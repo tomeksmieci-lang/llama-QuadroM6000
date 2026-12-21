@@ -1,76 +1,17 @@
-- name: Apply Maxwell MMVQ patch (b13578)
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
+name: Build Maxwell llama.cpp Windows CUDA
 
-          path = Path("ggml/src/ggml-cuda/mmvq.cu")
-          src = path.read_text(encoding="utf-8")
+on:
+  workflow_dispatch:
 
-          def replace_once(pattern: str, repl: str, label: str, flags: int = re.MULTILINE) -> None:
-              global src
-              new_src, count = re.subn(pattern, repl, src, count=1, flags=flags)
-              if count != 1:
-                  raise RuntimeError(f"Nie znaleziono unikalnego miejsca dla: {label}")
-              src = new_src
+permissions:
+  contents: read
 
-          # 1. Enum
-          replace_once(
-              r"(    MMVQ_PARAMETERS_ORIN)(,?\n)",
-              r"\1,\n    MMVQ_PARAMETERS_MAXWELL  // sm_5x (no __dp4a)\n",
-              "enum mmvq_parameter_table_id",
-          )
-
-          # 2. __device__ get_device_table_id()
-          replace_once(
-              r"(#elif defined\(__CUDA_ARCH__\) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA\n"
-              r"    return MMVQ_PARAMETERS_PASCAL_DP4A;\n)"
-              r"(?=\s*#else\n\s*return MMVQ_PARAMETERS_GENERIC;)",
-              r"\1#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL\n"
-              r"    return MMVQ_PARAMETERS_MAXWELL;\n",
-              "device get_device_table_id",
-          )
-
-          # 3. __host__ get_device_table_id(int cc)
-          replace_once(
-              r"(    if \(GGML_CUDA_CC_IS_NVIDIA\(cc\) && ggml_cuda_highest_compiled_arch\(cc\) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch\(cc\) < GGML_CUDA_CC_VOLTA\) \{\n"
-              r"        return MMVQ_PARAMETERS_PASCAL_DP4A;\n"
-              r"    \}\n)"
-              r"(?=\s*return MMVQ_PARAMETERS_GENERIC;)",
-              r"\1    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL) {\n"
-              r"        return MMVQ_PARAMETERS_MAXWELL;\n"
-              r"    }\n",
-              "host get_device_table_id",
-          )
-
-          # 4. Makra + calc_nwarps
-          replace_once(
-              r"(static constexpr __host__ __device__ int calc_nwarps\([^\n]*\n\s*\{)",
-              "#ifndef GGML_CUDA_MMVQ_MAXWELL_NWARPS\n"
-              "#define GGML_CUDA_MMVQ_MAXWELL_NWARPS 1\n"
-              "#endif\n"
-              "#ifndef GGML_CUDA_MMVQ_MAXWELL_RPB\n"
-              "#define GGML_CUDA_MMVQ_MAXWELL_RPB 4\n"
-              "#endif\n\n"
-              r"\1\n"
-              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
-              "        return ncols_dst == 1 && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_NWARPS : calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
-              "    }",
-              "calc_nwarps",
-          )
-
-          # 5. calc_rows_per_block
-          replace_once(
-              r"(static constexpr __host__ __device__ int calc_rows_per_block\([^\n]*\n\s*\{)",
-              r"\1\n"
-              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
-              "        return ncols_dst == 1 && !small_k && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_RPB : calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
-              "    }",
-              "calc_rows_per_block",
-          )
-
-          path.write_text(src, encoding="utf-8")
-          print("OK: zastosowano poprawki Maxwell w mmvq.cu")
-          PY
-          git diff --stat ggml/src/ggml-cuda/mmvq.cu
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout upstream llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13578
