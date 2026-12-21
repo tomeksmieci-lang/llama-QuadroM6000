@@ -112,16 +112,33 @@ jobs:
           cuda: '12.4.0'
           method: network
           sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
-
+      
+      - name: Create NVML stub header
+        shell: bash
+        run: |
+          mkdir -p build/nvml_stub
+          cat <<'EOF' > build/nvml_stub/nvml.h
+          #pragma once
+          typedef enum nvmlReturn_enum { NVML_SUCCESS = 0 } nvmlReturn_t;
+          typedef struct nvmlDevice_st* nvmlDevice_t;
+          typedef struct nvmlMemory_st { unsigned long long total, free, used; } nvmlMemory_t;
+          static inline nvmlReturn_t nvmlInit_v2(void) { return NVML_SUCCESS; }
+          static inline nvmlReturn_t nvmlShutdown(void) { return NVML_SUCCESS; }
+          static inline nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char* p, nvmlDevice_t* d) { (void)p; (void)d; return NVML_SUCCESS; }
+          static inline nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t d, nvmlMemory_t* m) { (void)d; if (m) { m->total = m->free = m->used = 0; } return NVML_SUCCESS; }
+          EOF
+          ls -la build/nvml_stub/nvml.h    
+          
       - name: Configure
         shell: bash
         run: |
+          NVML_INC="$(pwd -W)/build/nvml_stub"
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
-            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DGGML_CUDA_NO_NVML=ON
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DCMAKE_CUDA_FLAGS="-I${NVML_INC}"
 
       - name: Build
         shell: bash
-        run: cmake --build build --config Release --parallel 4
+        run: cmake --build build --config Release --parallel 2
 
       - name: Collect files
         shell: pwsh
