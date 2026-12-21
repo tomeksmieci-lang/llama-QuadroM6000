@@ -34,8 +34,18 @@ jobs:
               global src
               new_src, count = re.subn(pattern, repl, src, count=1, flags=flags)
               if count != 1:
-                  raise RuntimeError(f"Nie znaleziono unikalnego miejsca dla: {label}")
+                  raise RuntimeError(f"Nie znaleziono unikalnego miejsca dla: {label} (trafien: {count})")
               src = new_src
+
+          def dump_matches(name: str) -> None:
+              lines = src.splitlines()
+              for idx, line in enumerate(lines, 1):
+                  if name in line:
+                      start = max(0, idx - 3)
+                      end = min(len(lines), idx + 8)
+                      print(f"--- {name} around line {idx} ---")
+                      for j in range(start, end):
+                          print(f"{j+1}: {lines[j]}")
 
           replace_once(
               r"(    MMVQ_PARAMETERS_ORIN)(,?\n)",
@@ -63,29 +73,37 @@ jobs:
               "host get_device_table_id",
           )
 
-          replace_once(
-              r"(static constexpr __host__ __device__ int calc_nwarps\([^\n]*\n\s*\{)",
-              "#ifndef GGML_CUDA_MMVQ_MAXWELL_NWARPS\n"
-              "#define GGML_CUDA_MMVQ_MAXWELL_NWARPS 1\n"
-              "#endif\n"
-              "#ifndef GGML_CUDA_MMVQ_MAXWELL_RPB\n"
-              "#define GGML_CUDA_MMVQ_MAXWELL_RPB 4\n"
-              "#endif\n\n"
-              r"\1\n"
-              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
-              "        return ncols_dst == 1 && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_NWARPS : calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
-              "    }",
-              "calc_nwarps",
-          )
+          try:
+              replace_once(
+                  r"([^\n]*\bcalc_nwarps\b[\s\S]*?\n\s*\{)",
+                  "#ifndef GGML_CUDA_MMVQ_MAXWELL_NWARPS\n"
+                  "#define GGML_CUDA_MMVQ_MAXWELL_NWARPS 1\n"
+                  "#endif\n"
+                  "#ifndef GGML_CUDA_MMVQ_MAXWELL_RPB\n"
+                  "#define GGML_CUDA_MMVQ_MAXWELL_RPB 4\n"
+                  "#endif\n\n"
+                  r"\1\n"
+                  "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
+                  "        return ncols_dst == 1 && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_NWARPS : calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
+                  "    }",
+                  "calc_nwarps",
+              )
+          except RuntimeError:
+              dump_matches("calc_nwarps")
+              raise
 
-          replace_once(
-              r"(static constexpr __host__ __device__ int calc_rows_per_block\([^\n]*\n\s*\{)",
-              r"\1\n"
-              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
-              "        return ncols_dst == 1 && !small_k && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_RPB : calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
-              "    }",
-              "calc_rows_per_block",
-          )
+          try:
+              replace_once(
+                  r"([^\n]*\bcalc_rows_per_block\b[\s\S]*?\n\s*\{)",
+                  r"\1\n"
+                  "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
+                  "        return ncols_dst == 1 && !small_k && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_RPB : calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
+                  "    }",
+                  "calc_rows_per_block",
+              )
+          except RuntimeError:
+              dump_matches("calc_rows_per_block")
+              raise
 
           path.write_text(src, encoding="utf-8")
           print("OK: zastosowano poprawki Maxwell w mmvq.cu")
