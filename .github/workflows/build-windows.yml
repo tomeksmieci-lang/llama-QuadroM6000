@@ -15,3 +15,119 @@ jobs:
         with:
           repository: ggml-org/llama.cpp
           ref: b13578
+
+      - name: Show MMVQ lines
+        shell: bash
+        run: grep -n MMVQ ggml/src/ggml-cuda/mmvq.cu | head -80 || true
+
+      - name: Apply Maxwell MMVQ patch (b13578)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("ggml/src/ggml-cuda/mmvq.cu")
+          src = path.read_text(encoding="utf-8")
+
+          def replace_once(pattern: str, repl: str, label: str, flags: int = re.MULTILINE) -> None:
+              global src
+              new_src, count = re.subn(pattern, repl, src, count=1, flags=flags)
+              if count != 1:
+                  raise RuntimeError(f"Nie znaleziono unikalnego miejsca dla: {label}")
+              src = new_src
+
+          replace_once(
+              r"(    MMVQ_PARAMETERS_ORIN)(,?\n)",
+              r"\1,\n    MMVQ_PARAMETERS_MAXWELL  // sm_5x (no __dp4a)\n",
+              "enum mmvq_parameter_table_id",
+          )
+
+          replace_once(
+              r"(#elif defined\(__CUDA_ARCH__\) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA\n"
+              r"    return MMVQ_PARAMETERS_PASCAL_DP4A;\n)"
+              r"(?=\s*#else\n\s*return MMVQ_PARAMETERS_GENERIC;)",
+              r"\1#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL\n"
+              r"    return MMVQ_PARAMETERS_MAXWELL;\n",
+              "device get_device_table_id",
+          )
+
+          replace_once(
+              r"(    if \(GGML_CUDA_CC_IS_NVIDIA\(cc\) && ggml_cuda_highest_compiled_arch\(cc\) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch\(cc\) < GGML_CUDA_CC_VOLTA\) \{\n"
+              r"        return MMVQ_PARAMETERS_PASCAL_DP4A;\n"
+              r"    \}\n)"
+              r"(?=\s*return MMVQ_PARAMETERS_GENERIC;)",
+              r"\1    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL) {\n"
+              r"        return MMVQ_PARAMETERS_MAXWELL;\n"
+              r"    }\n",
+              "host get_device_table_id",
+          )
+
+          replace_once(
+              r"(static constexpr __host__ __device__ int calc_nwarps\([^\n]*\n\s*\{)",
+              "#ifndef GGML_CUDA_MMVQ_MAXWELL_NWARPS\n"
+              "#define GGML_CUDA_MMVQ_MAXWELL_NWARPS 1\n"
+              "#endif\n"
+              "#ifndef GGML_CUDA_MMVQ_MAXWELL_RPB\n"
+              "#define GGML_CUDA_MMVQ_MAXWELL_RPB 4\n"
+              "#endif\n\n"
+              r"\1\n"
+              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
+              "        return ncols_dst == 1 && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_NWARPS : calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
+              "    }",
+              "calc_nwarps",
+          )
+
+          replace_once(
+              r"(static constexpr __host__ __device__ int calc_rows_per_block\([^\n]*\n\s*\{)",
+              r"\1\n"
+              "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
+              "        return ncols_dst == 1 && !small_k && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_RPB : calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
+              "    }",
+              "calc_rows_per_block",
+          )
+
+          path.write_text(src, encoding="utf-8")
+          print("OK: zastosowano poprawki Maxwell w mmvq.cu")
+          PY
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release -j
+
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          if (Test-Path build/bin/Release) {
+            Copy-Item build/bin/Release/* dist/ -Force
+          } elseif (Test-Path build/bin) {
+            Get-ChildItem build/bin -File | Copy-Item -Destination dist/ -Force
+          }
+          if ($env:CUDA_PATH) {
+            $cuda = Join-Path $env:CUDA_PATH "bin"
+            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+              $p = Join-Path $cuda $dll
+              if (Test-Path $p) { Copy-Item $p dist/ -Force }
+            }
+          }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-maxwell-win-cuda
+          path: dist/
