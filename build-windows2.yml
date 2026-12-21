@@ -1,0 +1,69 @@
+name: Build Maxwell llama.cpp (Windows, CUDA)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_TAG: b13578
+  PATCH_URL: https://raw.githubusercontent.com/Escher2112/llama.cpp-maxwell/main/patches/maxwell-mmvq-llama.cpp-v1.1.1.patch
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout upstream llama.cpp at tag
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ env.LLAMA_TAG }}
+
+      - name: Show MMVQ table (for manual porting if patch fails)
+        shell: bash
+        run: grep -n "MMVQ" ggml/src/ggml-cuda/mmvq.cu | head -80 || true
+
+      - name: Download Maxwell patch
+        shell: bash
+        run: curl -fL -o maxwell.patch "$PATCH_URL"
+
+      - name: Apply Maxwell patch
+        shell: bash
+        run: |
+          if ! git apply --check maxwell.patch; then
+            echo "::error::Patch nie pasuje do $LLAMA_TAG. Zobacz krok 'Show MMVQ table' i przenieś zmianę ręcznie."
+            exit 1
+          fi
+          git apply maxwell.patch
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19   # sprawdź najnowszą wersję na Marketplace
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release -j
+
+      - name: Collect binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/bin/Release/* dist/
+          $cuda = "$env:CUDA_PATH\bin"
+          Copy-Item "$cuda\cudart64_12.dll","$cuda\cublas64_12.dll","$cuda\cublasLt64_12.dll" dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-maxwell-win-cuda
+          path: dist/
