@@ -156,7 +156,7 @@ jobs:
           NVML_INC="$(pwd -W)/build/nvml_stub"
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DCMAKE_CUDA_FLAGS="-I${NVML_INC}" -DLLAMA_OPENSSL=OFF
-
+            -DGGML_NATIVE=OFF -DGGML_AVX512=OFF
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel 2
