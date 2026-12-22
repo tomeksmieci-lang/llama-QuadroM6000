@@ -9,6 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+
     steps:
       - name: Checkout upstream llama.cpp
         uses: actions/checkout@v4
@@ -112,7 +113,7 @@ jobs:
           cuda: '12.4.0'
           method: network
           sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
-          
+
       - name: Pobierz prawdziwy naglowek NVML
         shell: pwsh
         run: |
@@ -131,16 +132,30 @@ jobs:
 
           New-Item -ItemType Directory -Force build/nvml_stub | Out-Null
           Copy-Item $header.FullName build/nvml_stub/nvml.h -Force
-          Write-Host "Skopiowano: $($header.FullName)"    
-      
-    
-          
+          Write-Host "Skopiowano: $($header.FullName)"
+
+      - name: Test odczytu promptu przez cuBLAS (Maxwell)
+        shell: pwsh
+        run: |
+          $plik = Get-ChildItem -Recurse -Filter mmq.cu | Select-Object -First 1
+          if (-not $plik) { throw "Nie znaleziono mmq.cu" }
+
+          $kod = Get-Content $plik.FullName -Raw
+          $wzor = 'bool\s+ggml_cuda_should_use_mmq\s*\([^)]*\bint\s+cc\b[^)]*\bne11\b[^)]*\)\s*\{'
+          $wynik = [regex]::Matches($kod, $wzor)
+          if ($wynik.Count -ne 1) { throw "Kod wyglada inaczej, znaleziono: $($wynik.Count)" }
+
+          $miejsce = $wynik[0].Index + $wynik[0].Length
+          $kod = $kod.Insert($miejsce, "`n    if (cc < 600 && ne11 >= 64) { return false; }`n")
+          Set-Content $plik.FullName $kod -NoNewline
+          Write-Host "Zmieniono: $($plik.FullName)"
+
       - name: Configure
         shell: bash
         run: |
           NVML_INC="$(pwd -W)/build/nvml_stub"
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
-            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DCMAKE_CUDA_FLAGS="-I${NVML_INC}"
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DCMAKE_CUDA_FLAGS="-I${NVML_INC}" -DLLAMA_OPENSSL=OFF
 
       - name: Build
         shell: bash
@@ -150,18 +165,22 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
+
           if (Test-Path build/bin/Release) {
             Copy-Item build/bin/Release/* dist/ -Force
           } elseif (Test-Path build/bin) {
             Get-ChildItem build/bin -File | Copy-Item -Destination dist/ -Force
           }
+
           if ($env:CUDA_PATH) {
             $cuda = Join-Path $env:CUDA_PATH "bin"
+
             foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
               $p = Join-Path $cuda $dll
               if (Test-Path $p) { Copy-Item $p dist/ -Force }
             }
           }
+
           Get-ChildItem dist | Select-Object Name, Length
 
       - name: Upload artifact
