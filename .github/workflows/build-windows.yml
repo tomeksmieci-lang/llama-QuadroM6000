@@ -79,29 +79,29 @@ jobs:
           )
 
           replace_once(
-              r"([^\n]*\bcalc_nwarps\b[\s\S]*?\n\s*\{)",
+              r"(static constexpr __host__ __device__ int calc_nwarps\(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false\) \{)",
+              r"\1\n"
               "#ifndef GGML_CUDA_MMVQ_MAXWELL_NWARPS\n"
               "#define GGML_CUDA_MMVQ_MAXWELL_NWARPS 1\n"
               "#endif\n"
               "#ifndef GGML_CUDA_MMVQ_MAXWELL_RPB\n"
               "#define GGML_CUDA_MMVQ_MAXWELL_RPB 4\n"
-              "#endif\n\n"
-              r"\1\n"
+              "#endif\n"
               "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
               "        return ncols_dst == 1 && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_NWARPS : calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
               "    }",
               "calc_nwarps",
-              required=False,
+              required=True,
           )
 
           replace_once(
-              r"([^\n]*\bcalc_rows_per_block\b[\s\S]*?\n\s*\{)",
+              r"(static constexpr __host__ __device__ int calc_rows_per_block\(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1\) \{)",
               r"\1\n"
               "    if (table_id == MMVQ_PARAMETERS_MAXWELL) {\n"
               "        return ncols_dst == 1 && !small_k && type != GGML_TYPE_NVFP4 ? GGML_CUDA_MMVQ_MAXWELL_RPB : calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
               "    }",
               "calc_rows_per_block",
-              required=False,
+              required=True,
           )
 
           path.write_text(src, encoding="utf-8")
