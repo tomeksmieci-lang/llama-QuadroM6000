@@ -310,6 +310,12 @@ Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.
 Legal values: `auto`, `f16`, `fp16`, `bf16`, `f32`, `fp32`.
 
+#### GGML_CUDA_DEQUANT_CACHE
+
+Enables the experimental cache of dequantized weights for the FP32 cuBLAS path. Set it to a positive maximum cache size in MiB, for example `GGML_CUDA_DEQUANT_CACHE=2048` for 2 GiB. The cache is disabled by default.
+
+Only constant, contiguous quantized weight tensors are cached. If the limit is reached or allocation fails, the normal conversion path is used. This experiment does not cache activations or trainable parameters.
+
 #### GGML_CUDA_MMQ_PREC
 
 Override the activation precision that the model requests for NVFP4 and MXFP4 matrix multiplications.
