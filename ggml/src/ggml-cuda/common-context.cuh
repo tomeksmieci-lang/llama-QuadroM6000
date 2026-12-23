@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -143,6 +144,17 @@ struct ggml_cuda_pool_alloc {
 };
 
 
+struct ggml_cuda_dequant_cache_entry {
+    void * ptr = nullptr;
+    size_t size = 0;
+    int device = 0;
+    ggml_backend_buffer_t buffer = nullptr;
+    const void * data = nullptr;
+    ggml_type type = GGML_TYPE_COUNT;
+    int64_t ne[GGML_MAX_DIMS] = {};
+    size_t nb[GGML_MAX_DIMS] = {};
+};
+
 // backend interface
 
 struct ggml_tensor_extra_gpu {
@@ -195,6 +207,10 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    std::unordered_map<const ggml_tensor *, ggml_cuda_dequant_cache_entry> dequant_cache;
+    std::mutex dequant_cache_mutex;
+    size_t dequant_cache_size = 0;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;

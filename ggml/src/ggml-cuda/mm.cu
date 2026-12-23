@@ -12,7 +12,9 @@
 #include "mm-small-k.cuh"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -81,6 +83,107 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+static size_t ggml_cuda_dequant_cache_limit() {
+    static const size_t limit = []() -> size_t {
+        const char * env = getenv("GGML_CUDA_DEQUANT_CACHE");
+        if (env == nullptr) {
+            return 0;
+        }
+
+        char * end = nullptr;
+        const unsigned long long mib = strtoull(env, &end, 10);
+        constexpr unsigned long long bytes_per_mib = 1024ull * 1024ull;
+        if (end == env || *end != '\0' || mib == 0 || mib > std::numeric_limits<size_t>::max() / bytes_per_mib) {
+            return 0;
+        }
+        return (size_t) (mib * bytes_per_mib);
+    }();
+    return limit;
+}
+
+static bool ggml_cuda_dequant_cache_candidate(const ggml_tensor * src0) {
+    return src0->buffer != nullptr && src0->data != nullptr && src0->view_src == nullptr && src0->op == GGML_OP_NONE &&
+        (src0->flags & GGML_TENSOR_FLAG_PARAM) == 0 &&
+        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && ggml_is_contiguously_allocated(src0);
+}
+
+static bool ggml_cuda_dequant_cache_matches(const ggml_cuda_dequant_cache_entry & entry, const ggml_tensor * src0) {
+    if (entry.buffer != src0->buffer || entry.data != src0->data || entry.type != src0->type) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (entry.ne[i] != src0->ne[i] || entry.nb[i] != src0->nb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template<typename ConvertFunc>
+static const float * ggml_cuda_dequant_cache_get_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ConvertFunc convert_func) {
+    const size_t limit = ggml_cuda_dequant_cache_limit();
+    const int64_t n_elements = ggml_nelements(src0);
+    if (limit == 0 || n_elements <= 0 || (uint64_t) n_elements > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return nullptr;
+    }
+
+    const size_t size = (size_t) n_elements * sizeof(float);
+
+    ggml_cuda_set_device(ctx.device);
+    cudaStreamCaptureStatus capture_status;
+    if (cudaStreamIsCapturing(ctx.stream(), &capture_status) != cudaSuccess || capture_status != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx.dequant_cache_mutex);
+
+    const auto it = ctx.dequant_cache.find(src0);
+    if (it != ctx.dequant_cache.end()) {
+        return ggml_cuda_dequant_cache_matches(it->second, src0) ? (const float *) it->second.ptr : nullptr;
+    }
+
+    if (size > limit || ctx.dequant_cache_size > limit - size) {
+        return nullptr;
+    }
+
+    void * ptr = nullptr;
+    cudaError_t err = cudaMalloc(&ptr, size);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    convert_func(src0->data, (float *) ptr, n_elements, ctx.stream());
+    const cudaError_t launch_err = cudaGetLastError();
+    const cudaError_t sync_err = cudaStreamSynchronize(ctx.stream());
+    if (launch_err != cudaSuccess || sync_err != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(ptr);
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    ggml_cuda_dequant_cache_entry entry = {};
+    entry.ptr    = ptr;
+    entry.size   = size;
+    entry.device = ctx.device;
+    entry.buffer = src0->buffer;
+    entry.data   = src0->data;
+    entry.type   = src0->type;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        entry.ne[i] = src0->ne[i];
+        entry.nb[i] = src0->nb[i];
+    }
+
+    ctx.dequant_cache.emplace(src0, entry);
+    ctx.dequant_cache_size += size;
+    GGML_LOG_DEBUG(GGML_CUDA_NAME " dequant cache: stored tensor %p, %.2f MiB (total %.2f MiB)\n",
+        (void *) src0, size / (1024.0 * 1024.0), ctx.dequant_cache_size / (1024.0 * 1024.0));
+    return (const float *) ptr;
+}
+
 // the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
 static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
     switch (compute_type) {
@@ -137,26 +240,42 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
-        src0_alloc.alloc(ggml_nelements(src0));
+        const bool src0_contiguous = ggml_is_contiguously_allocated(src0);
 
-        if (ggml_is_contiguously_allocated(src0)) {
-            const auto convert_func = traits::convert(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+        if constexpr (compute_type == GGML_TYPE_F32) {
+            if (src0_contiguous && ggml_cuda_dequant_cache_candidate(src0)) {
+                const auto convert_func = traits::convert(src0->type);
+                GGML_ASSERT(convert_func != nullptr);
+                src0_ptr = ggml_cuda_dequant_cache_get_f32(ctx, src0, convert_func);
+            }
+        }
+
+        if (src0_ptr == nullptr) {
+            src0_alloc.alloc(ggml_nelements(src0));
+
+            if (src0_contiguous) {
+                const auto convert_func = traits::convert(src0->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            } else {
+                const auto convert_func = traits::convert_nc(src0->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            }
+            src0_ptr = src0_alloc.get();
+        }
+
+        if (src0_contiguous) {
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
         } else {
-            const auto convert_func = traits::convert_nc(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
             s01 = ne00;
             s02 = ne01*s01;
             s03 = ne02*s02;
             is_src0_cont_2 = true;
         }
-        src0_ptr = src0_alloc.get();
     }
 
     if (src1->type == compute_type) {

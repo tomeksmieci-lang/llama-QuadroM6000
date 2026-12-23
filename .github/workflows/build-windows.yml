@@ -11,11 +11,11 @@ jobs:
     runs-on: windows-2022
 
     steps:
-      - name: Checkout upstream llama.cpp
+      - name: Checkout llama.cpp
         uses: actions/checkout@v4
         with:
-          repository: ggml-org/llama.cpp
-          ref: b13578
+          repository: tomeksmieci-lang/llama-QuadroM6000
+          ref: ${{ github.sha }}
 
       - name: Inspect MMVQ and calc_nwarps in b13578
         shell: bash
