@@ -155,7 +155,7 @@ static const float * ggml_cuda_dequant_cache_get_f32(ggml_backend_cuda_context &
         return nullptr;
     }
 
-    convert_func(src0->data, ptr, n_elements, ctx.stream());
+    convert_func(src0->data, (float *) ptr, n_elements, ctx.stream());
     const cudaError_t launch_err = cudaGetLastError();
     const cudaError_t sync_err = cudaStreamSynchronize(ctx.stream());
     if (launch_err != cudaSuccess || sync_err != cudaSuccess) {
