@@ -1,0 +1,85 @@
+name: Build Maxwell K-quant llama.cpp v1.2.0 Windows CUDA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: tomeksmieci-lang/llama-QuadroM6000
+          ref: ${{ github.sha }}
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.4.0'
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
+
+      - name: Pobierz prawdziwy naglowek NVML
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/NVIDIA/go-nvml.git nvml-source
+          if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie pobrac NVML" }
+
+          $header = Get-ChildItem nvml-source -Filter nvml.h -Recurse |
+            Where-Object {
+              (Get-Content $_.FullName -Raw) -match "NVML_BRAND_NVIDIA_RTX"
+            } |
+            Select-Object -First 1
+
+          if (-not $header) {
+            throw "Nie znaleziono odpowiedniego pliku nvml.h"
+          }
+
+          New-Item -ItemType Directory -Force build/nvml_stub | Out-Null
+          Copy-Item $header.FullName build/nvml_stub/nvml.h -Force
+          Write-Host "Skopiowano: $($header.FullName)"
+
+      - name: Configure
+        shell: bash
+        run: |
+          NVML_INC="$(pwd -W)/build/nvml_stub"
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DLLAMA_CURL=OFF -DCMAKE_CUDA_FLAGS="-I${NVML_INC}" -DLLAMA_OPENSSL=OFF \
+            -DGGML_NATIVE=OFF -DGGML_AVX512=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+
+          if (Test-Path build/bin/Release) {
+            Copy-Item build/bin/Release/* dist/ -Force
+          } elseif (Test-Path build/bin) {
+            Get-ChildItem build/bin -File | Copy-Item -Destination dist/ -Force
+          }
+
+          if ($env:CUDA_PATH) {
+            $cuda = Join-Path $env:CUDA_PATH "bin"
+
+            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+              $p = Join-Path $cuda $dll
+              if (Test-Path $p) { Copy-Item $p dist/ -Force }
+            }
+          }
+
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-maxwell-v120-kquant-win-cuda
+          path: dist/
